@@ -16,3 +16,4 @@ experiments/cityscapes/dataset
 
 mtl.egg-info
 *.pyc
+dataset/
