@@ -7,7 +7,7 @@ import torch.nn.functional as F
 import torch_geometric.transforms as T
 from torch_geometric.datasets import QM9
 from torch_geometric.loader import DataLoader
-from tqdm import trange
+from tqdm import trange, tqdm
 import wandb
 
 from experiments.quantum_chemistry.models import Net
@@ -77,6 +77,10 @@ def main(
     targets: list = None,
     scale_target: bool = True,
     main_task: int = None,
+    train_subset: int = -1,
+    val_subset: int = -1,
+    test_subset: int = -1,
+    num_workers: int = 0,
 ):
     dim = 64
     model = Net(n_tasks=len(targets), num_features=11, dim=dim).to(device)
@@ -85,9 +89,15 @@ def main(
     dataset = QM9(data_path, transform=transform).shuffle()
 
     # Split datasets.
-    test_dataset = dataset[:10000]
-    val_dataset = dataset[10000:20000]
-    train_dataset = dataset[20000:]
+    def _select_range(start: int, count: int):
+        if count is None or count < 0:
+            return dataset[start:]
+        end = start + count
+        return dataset[start:end]
+
+    test_dataset = _select_range(0, test_subset)
+    val_dataset = _select_range(10000, val_subset)
+    train_dataset = _select_range(20000, train_subset)
 
     std = None
     if scale_target:
@@ -97,13 +107,25 @@ def main(
         dataset.data.y[:, targets] = (dataset.data.y[:, targets] - mean) / std
 
     test_loader = DataLoader(
-        test_dataset, batch_size=batch_size, shuffle=False, num_workers=0
+        test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        persistent_workers=num_workers > 0,
     )
     val_loader = DataLoader(
-        val_dataset, batch_size=batch_size, shuffle=False, num_workers=0
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        persistent_workers=num_workers > 0,
     )
     train_loader = DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True, num_workers=0
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        persistent_workers=num_workers > 0,
     )
 
     weight_method = WeightMethods(
@@ -140,7 +162,9 @@ def main(
 
     for epoch in epoch_iterator:
         lr = scheduler.optimizer.param_groups[0]["lr"]
-        for j, data in enumerate(train_loader):
+        for j, data in enumerate(
+            tqdm(train_loader, leave=False, desc="train batches")
+        ):
             model.train()
 
             data = data.to(device)
@@ -227,6 +251,7 @@ def main(
         else:
             name = f"{args.method}_sd{args.seed}"
 
+        os.makedirs("./save", exist_ok=True)
         torch.save({
             "avg_cost": avg_cost,
             "losses": loss_list,
@@ -239,13 +264,41 @@ if __name__ == "__main__":
     parser.set_defaults(
         data_path=os.path.join(os.getcwd(), "dataset"),
         lr=1e-3,
-        n_epochs=300,
+        n_epochs=1,
         batch_size=120,
         method="nashmtl",
+        num_workers=4,
+        train_subset=15000,
+        val_subset=3000,
+        test_subset=3000,
     )
     parser.add_argument("--scale-y", default=False, type=str2bool)
     parser.add_argument("--wandb_project", type=str, default=None, help="Name of Weights & Biases Project.")
     parser.add_argument("--wandb_entity", type=str, default=None, help="Name of Weights & Biases Entity.")
+    parser.add_argument(
+        "--num-workers",
+        dest="num_workers",
+        type=int,
+        help="Number of data-loading workers to use (set to 0 if you hit multiprocessing issues).",
+    )
+    parser.add_argument(
+        "--train-subset",
+        dest="train_subset",
+        type=int,
+        help="Number of training graphs from the QM9 split to use (-1 keeps the full split).",
+    )
+    parser.add_argument(
+        "--val-subset",
+        dest="val_subset",
+        type=int,
+        help="Number of validation graphs from the QM9 split to use (-1 keeps the full split).",
+    )
+    parser.add_argument(
+        "--test-subset",
+        dest="test_subset",
+        type=int,
+        help="Number of test graphs from the QM9 split to use (-1 keeps the full split).",
+    )
     args = parser.parse_args()
 
     # set seed
@@ -269,6 +322,10 @@ if __name__ == "__main__":
         targets=targets,
         scale_target=args.scale_y,
         main_task=args.main_task,
+        train_subset=args.train_subset,
+        val_subset=args.val_subset,
+        test_subset=args.test_subset,
+        num_workers=args.num_workers,
     )
 
     if wandb.run is not None:
