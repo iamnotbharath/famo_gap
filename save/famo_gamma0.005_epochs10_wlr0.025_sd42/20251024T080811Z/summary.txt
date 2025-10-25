@@ -1,0 +1,10 @@
+Run name: famo_gamma0.005_epochs10_wlr0.025_sd42
+Timestamp (UTC): 20251024T080811Z
+Total epochs: 10
+Best validation delta observed at epoch 2: 49712.665835
+Corresponding test delta: 49796.502908
+Validation loss at that epoch: 16363.397461
+Test loss at that epoch: 16374.534180
+Interpretation:
+  • Lower delta values indicate more balanced task performance.
+  • Compare these numbers across gamma settings to identify trends.

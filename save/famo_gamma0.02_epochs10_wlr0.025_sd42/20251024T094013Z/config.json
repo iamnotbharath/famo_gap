@@ -1,0 +1,16 @@
+{
+  "method": "famo",
+  "gamma": 0.02,
+  "initial_lr": 0.001,
+  "method_params_lr": 0.025,
+  "batch_size": 120,
+  "n_epochs": 10,
+  "train_subset": 10000,
+  "val_subset": 2000,
+  "test_subset": 2000,
+  "num_workers": 4,
+  "seed": 42,
+  "scale_target": false,
+  "main_task": 0,
+  "device": "cpu"
+}

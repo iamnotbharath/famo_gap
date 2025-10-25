@@ -1,6 +1,10 @@
 from argparse import ArgumentParser
 import os
 
+import csv
+import json
+from datetime import datetime
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -153,12 +157,15 @@ def main(
     best_test_delta = np.inf
     best_val_delta = np.inf
     best_test_results = None
+    best_epoch = -1
 
     avg_cost = np.zeros([n_epochs, 13*2], dtype=np.float32)
     deltas = np.zeros([n_epochs], dtype=np.float32)
 
     # some extra statistics we save during training
     loss_list = []
+    epoch_records = []
+    initial_lr = optimizer.param_groups[0]["lr"]
 
     for epoch in epoch_iterator:
         lr = scheduler.optimizer.param_groups[0]["lr"]
@@ -211,6 +218,7 @@ def main(
             best_test_results = test_loss_dict
             best_val_delta = val_delta
             best_test_delta = test_delta
+            best_epoch = epoch
 
         avg_cost[epoch,0] = val_loss
         avg_cost[epoch,1] = val_delta
@@ -218,6 +226,22 @@ def main(
         avg_cost[epoch,13] = test_loss
         avg_cost[epoch,14:14+11] = test_loss_dict["avg_task_losses"]
         deltas[epoch] = test_delta
+
+        epoch_records.append(
+            dict(
+                epoch=epoch,
+                lr=lr,
+                train_loss=float(losses.mean().item()),
+                val_loss=float(val_loss),
+                val_delta=float(val_delta),
+                test_loss=float(test_loss),
+                test_delta=float(test_delta),
+                best_val=float(best_val),
+                best_val_delta=float(best_val_delta),
+                best_test=float(best_test),
+                best_test_delta=float(best_test_delta),
+            )
+        )
 
         # for logger
         epoch_iterator.set_description(
@@ -243,20 +267,88 @@ def main(
 
         if "famo" in args.method:
             if args.scale_y:
-                name = f"{args.method}_gamma{args.gamma}_wlr{args.method_params_lr}_scale_sd{args.seed}"
+                name = (
+                    f"{args.method}_gamma{args.gamma}_epochs{n_epochs}_"
+                    f"wlr{args.method_params_lr}_scale_sd{args.seed}"
+                )
             else:
-                name = f"{args.method}_gamma{args.gamma}_wlr{args.method_params_lr}_sd{args.seed}"
+                name = (
+                    f"{args.method}_gamma{args.gamma}_epochs{n_epochs}_"
+                    f"wlr{args.method_params_lr}_sd{args.seed}"
+                )
         elif "stl" in args.method:
-            name = f"{args.method}_task{args.main_task}_sd{args.seed}"
+            name = f"{args.method}_epochs{n_epochs}_task{args.main_task}_sd{args.seed}"
         else:
-            name = f"{args.method}_sd{args.seed}"
+            name = f"{args.method}_epochs{n_epochs}_sd{args.seed}"
 
         os.makedirs("./save", exist_ok=True)
+
+        timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+        run_dir = os.path.join("save", name, timestamp)
+        os.makedirs(run_dir, exist_ok=True)
+
+        with open(os.path.join(run_dir, "config.json"), "w") as f:
+            json.dump(
+                dict(
+                    method=method,
+                    gamma=getattr(args, "gamma", None),
+                    initial_lr=initial_lr,
+                    method_params_lr=method_params_lr,
+                    batch_size=batch_size,
+                    n_epochs=n_epochs,
+                    train_subset=train_subset,
+                    val_subset=val_subset,
+                    test_subset=test_subset,
+                    num_workers=num_workers,
+                    seed=args.seed,
+                    scale_target=scale_target,
+                    main_task=main_task,
+                    device=str(device),
+                ),
+                f,
+                indent=2,
+            )
+
+        metrics_path = os.path.join(run_dir, "metrics.csv")
+        metrics_fieldnames = [
+            "epoch",
+            "lr",
+            "train_loss",
+            "val_loss",
+            "val_delta",
+            "test_loss",
+            "test_delta",
+            "best_val",
+            "best_val_delta",
+            "best_test",
+            "best_test_delta",
+        ]
+        with open(metrics_path, "w", newline="") as csvfile:
+            writer = csv.DictWriter(csvfile, fieldnames=metrics_fieldnames)
+            writer.writeheader()
+            for record in epoch_records:
+                writer.writerow(record)
+
+        summary_lines = [
+            f"Run name: {name}",
+            f"Timestamp (UTC): {timestamp}",
+            f"Total epochs: {n_epochs}",
+            f"Best validation delta observed at epoch {best_epoch}: {best_val_delta:.6f}",
+            f"Corresponding test delta: {best_test_delta:.6f}",
+            f"Validation loss at that epoch: {best_val:.6f}",
+            f"Test loss at that epoch: {best_test:.6f}",
+            "Interpretation:",
+            "  • Lower delta values indicate more balanced task performance.",
+            "  • Compare these numbers across gamma settings to identify trends.",
+        ]
+        with open(os.path.join(run_dir, "summary.txt"), "w") as f:
+            f.write("\n".join(summary_lines))
+
         torch.save({
             "avg_cost": avg_cost,
             "losses": loss_list,
             "delta_m": deltas,
-        }, f"./save/{name}.stats")
+        }, os.path.join(run_dir, f"{name}.stats"))
 
 
 if __name__ == "__main__":
@@ -266,11 +358,11 @@ if __name__ == "__main__":
         lr=1e-3,
         n_epochs=1,
         batch_size=120,
-        method="nashmtl",
+        method="famo",
         num_workers=4,
-        train_subset=15000,
-        val_subset=3000,
-        test_subset=3000,
+        train_subset=10000,
+        val_subset=2000,
+        test_subset=2000,
     )
     parser.add_argument("--scale-y", default=False, type=str2bool)
     parser.add_argument("--wandb_project", type=str, default=None, help="Name of Weights & Biases Project.")
@@ -299,7 +391,20 @@ if __name__ == "__main__":
         type=int,
         help="Number of test graphs from the QM9 split to use (-1 keeps the full split).",
     )
+    default_args = parser.parse_args([])
     args = parser.parse_args()
+
+    locked_parameters = {
+        key
+        for key in vars(default_args).keys()
+        if key not in {"gamma", "n_epochs", "wandb_project", "wandb_entity"}
+    }
+
+    for key in locked_parameters:
+        if getattr(args, key) != getattr(default_args, key):
+            raise ValueError(
+                f"Parameter '{key}' is locked. Only '--gamma' may be changed via CLI."
+            )
 
     # set seed
     set_seed(args.seed)
